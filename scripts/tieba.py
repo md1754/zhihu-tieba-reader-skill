@@ -29,14 +29,24 @@ logging.getLogger().setLevel(logging.CRITICAL)
 def ensure_aiotieba():
     try:
         import aiotieba  # noqa: F401
+        return
     except ImportError:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--user", "-q", "aiotieba"],
-            check=True,
-            timeout=180,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        pass
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--user", "-q", "aiotieba"],
+        timeout=180,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("自动安装贴吧依赖失败: " + (proc.stderr or "")[-300:])
+    import site, importlib
+    user_site = site.getusersitepackages()
+    if user_site not in sys.path:
+        sys.path.insert(0, user_site)
+    site.addsitedir(user_site)
+    importlib.invalidate_caches()
 
 
 def emit(obj, code=0):
