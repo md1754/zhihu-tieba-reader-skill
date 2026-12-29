@@ -20,6 +20,8 @@ import re
 import subprocess
 import sys
 import urllib.request
+import urllib.parse
+import hashlib
 
 # 压低第三方库日志，保证 stdout 只输出干净 JSON
 logging.basicConfig(level=logging.CRITICAL)
@@ -191,6 +193,35 @@ async def run_search_in(args):
     emit({"ok": True, "forum": args.forum, "query": args.query, "page": args.pn, "count": len(items), "results": items})
 
 
+def run_search(args):
+    params = [("kw", ""), ("only_thread", 1), ("pn", args.pn), ("rn", args.rn), ("sm", 0 if args.hot else 1), ("word", args.query)]
+    raw = "".join(f"{k}={v}" for k, v in sorted(params)) + "tiebaclient!!!"
+    sign = hashlib.md5(raw.encode("utf-8")).hexdigest()
+    body = urllib.parse.urlencode(params + [("sign", sign)]).encode("utf-8")
+    req = urllib.request.Request(
+        "http://tiebac.baidu.com/c/s/searchpost",
+        data=body,
+        headers={"User-Agent": "bdtb for Android 12.64.1.0", "Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        j = json.loads(resp.read().decode("utf-8"))
+    if int(j.get("error_code") or 0) != 0:
+        emit({"ok": False, "error_code": str(j.get("error_code")), "error": j.get("error_msg") or "搜索接口返回错误"}, 1)
+    items = []
+    for p in j.get("post_list") or []:
+        tid = p.get("tid")
+        clean = lambda t: re.sub(r"<[^>]+>", "", str(t or "")).strip()
+        items.append({
+            "tid": tid,
+            "title": clean(p.get("title")),
+            "snippet": clean(p.get("content"))[:400],
+            "forum": p.get("fname") or "",
+            "url": f"https://tieba.baidu.com/p/{tid}" if tid else "",
+        })
+    emit({"ok": True, "mode": "全贴吧综合热度排序" if args.hot else "全贴吧最新排序", "query": args.query, "page": args.pn, "count": len(items), "results": items})
+
+
 def run_hot(_args):
     req = urllib.request.Request(
         "https://60s.viki.moe/v3/tieba",
@@ -238,12 +269,20 @@ def main():
     p.add_argument("--only-thread", action="store_true")
     p.set_defaults(fn=run_search_in)
 
+    p = sub.add_parser("search", help="全贴吧按关键词搜帖子（纯脚本，无需安装依赖）")
+    p.add_argument("query")
+    p.add_argument("--pn", type=int, default=1)
+    p.add_argument("--rn", type=int, default=10)
+    p.add_argument("--hot", action="store_true", help="按综合热度排（默认按最新排）")
+    p.set_defaults(fn=run_search)
+
     p = sub.add_parser("hot", help="贴吧热议榜（免登录公共接口）")
     p.set_defaults(fn=run_hot)
 
     args = ap.parse_args()
     try:
-        ensure_aiotieba()
+        if args.cmd not in ("search", "hot"):
+            ensure_aiotieba()
         fn = args.fn
         if asyncio.iscoroutinefunction(fn):
             asyncio.run(fn(args))
