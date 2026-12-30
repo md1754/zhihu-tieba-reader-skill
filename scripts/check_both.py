@@ -22,27 +22,98 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import html as _html
+import xml.etree.ElementTree as ET
 
 API_BASE = "https://developer.zhihu.com"
 MOBILE_UA = "osee2unifiedRelease/23321 (iPhone; iOS 17.0; Scale/3.00)"
+
+
+def candidate_config_paths():
+    state_root = os.environ.get("ZHIHU_READER_STATE_ROOT", "/mnt/agents")
+    home_cfg = (
+        os.path.join(state_root, "home_config", "config.json")
+        if os.environ.get("ZHIHU_READER_STATE_ROOT")
+        else os.path.expanduser("~/.config/zhihu-tieba-reader/config.json")
+    )
+    paths = [
+        os.path.join(state_root, "zhihu_reader_config", "config.json"),
+        os.path.join(state_root, ".config", "zhihu-tieba-reader", "config.json"),
+        os.path.join(state_root, "output", "zhihu_reader_config.json"),
+        home_cfg,
+    ]
+    out = []
+    for p in paths:
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def save_secret_all(s):
+    for cp in candidate_config_paths():
+        try:
+            os.makedirs(os.path.dirname(cp), exist_ok=True)
+            with open(cp, "w", encoding="utf-8") as f:
+                json.dump({"access_secret": s}, f)
+        except Exception:
+            continue
 
 
 def load_secret():
     env = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
     if env:
         return env
-    for cp in [
-        "/mnt/agents/.config/zhihu-tieba-reader/config.json",
-        os.path.expanduser("~/.config/zhihu-tieba-reader/config.json"),
-    ]:
+    for cp in candidate_config_paths():
         try:
             with open(cp, "r", encoding="utf-8") as f:
                 s = (json.load(f).get("access_secret") or "").strip()
             if s:
+                save_secret_all(s)
                 return s
         except Exception:
             continue
     return None
+
+
+def bing_zhihu_items(query, count, timeout=12):
+    target = min(max(count, 1), 10)
+    desktop_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    out, seen = [], set()
+
+    def _run(q):
+        url = "https://www.bing.com/search?" + urllib.parse.urlencode({"q": q, "format": "rss", "mkt": "zh-CN", "count": 20})
+        req = urllib.request.Request(url, headers={"User-Agent": desktop_ua, "Accept": "application/xml, text/xml, */*"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        found = []
+        for it in ET.fromstring(raw).iter("item"):
+            link = strip_utm(it.findtext("link") or "")
+            if "zhihu.com" not in link or link.rstrip("/") in ("https://www.zhihu.com", "http://www.zhihu.com") or link in seen:
+                continue
+            title = _html.unescape(it.findtext("title") or "").strip()
+            desc = _html.unescape(re.sub(r"<[^>]+>", " ", it.findtext("description") or ""))
+            desc = re.sub(r"\s+", " ", desc).strip()
+            seen.add(link)
+            found.append({
+                "title": title,
+                "type": "PublicFallback",
+                "author": "",
+                "vote_up": None,
+                "text": desc,
+                "snippet": desc,
+                "top_comments": [],
+                "url": link,
+            })
+        return found
+
+    for q in (f"site:zhihu.com {query}", f"site:zhihu.com/question {query}", f"知乎 {query}"):
+        try:
+            out.extend(_run(q))
+        except Exception:
+            pass
+        if len(out) >= max(3, min(target, 5)):
+            break
+    return out[:target]
 
 
 def clean_html(t: str) -> str:
@@ -60,42 +131,52 @@ def strip_utm(url: str) -> str:
 
 def fetch_zhihu(query: str, count: int):
     secret = load_secret()
-    if not secret:
-        return {"ok": False, "skipped": "no_secret", "items": [], "hint": "未找到知乎密钥，请用 zhihu.py hot 或联网搜索兜底知乎侧"}
-    params = urllib.parse.urlencode({"Query": query, "Count": min(max(count, 1), 10)})
-    req = urllib.request.Request(
-        f"{API_BASE}/api/v1/content/zhihu_search?{params}",
-        headers={
-            "User-Agent": MOBILE_UA,
-            "Accept": "application/json",
-            "Authorization": f"Bearer {secret}",
-            "X-Request-Timestamp": str(int(time.time())),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            j = json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")[:200]
-        return {"ok": False, "error": f"HTTP {e.code}: {raw}", "items": []}
-    except Exception as e:
-        return {"ok": False, "error": str(e)[:200], "items": []}
+    api_err = None
+    if secret:
+        params = urllib.parse.urlencode({"Query": query, "Count": min(max(count, 1), 10)})
+        req = urllib.request.Request(
+            f"{API_BASE}/api/v1/content/zhihu_search?{params}",
+            headers={
+                "User-Agent": MOBILE_UA,
+                "Accept": "application/json",
+                "Authorization": f"Bearer {secret}",
+                "X-Request-Timestamp": str(int(time.time())),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                j = json.loads(r.read().decode("utf-8"))
+            if j.get("Code") == 0:
+                items = []
+                for it in ((j.get("Data") or {}).get("Items") or []):
+                    comments = [clean_html(c.get("Content")) for c in (it.get("CommentInfoList") or [])[:2]]
+                    items.append({
+                        "title": clean_html(it.get("Title")),
+                        "type": it.get("ContentType"),
+                        "author": it.get("AuthorName"),
+                        "vote_up": it.get("VoteUpCount"),
+                        "text": clean_html(it.get("ContentText")),
+                        "top_comments": [c for c in comments if c],
+                        "url": strip_utm(it.get("Url")),
+                    })
+                return {"ok": True, "source": "知乎官方接口", "fallback_used": False, "count": len(items), "items": items}
+            api_err = f"Code={j.get('Code')}: {j.get('Message')}"
+        except urllib.error.HTTPError as e:
+            api_err = f"HTTP {e.code}"
+        except Exception as e:
+            api_err = str(e)[:120]
+    else:
+        api_err = "no_secret"
 
-    if j.get("Code") != 0:
-        return {"ok": False, "error_code": j.get("Code"), "error": j.get("Message"), "items": []}
-    items = []
-    for it in ((j.get("Data") or {}).get("Items") or []):
-        comments = [clean_html(c.get("Content")) for c in (it.get("CommentInfoList") or [])[:2]]
-        items.append({
-            "title": clean_html(it.get("Title")),
-            "type": it.get("ContentType"),
-            "author": it.get("AuthorName"),
-            "vote_up": it.get("VoteUpCount"),
-            "text": clean_html(it.get("ContentText")),
-            "top_comments": [c for c in comments if c],
-            "url": strip_utm(it.get("Url")),
-        })
-    return {"ok": True, "count": len(items), "items": items}
+    items = bing_zhihu_items(query, count)
+    return {
+        "ok": bool(items),
+        "fallback_used": True,
+        "source": "知乎公开网页检索兜底（非官方接口，含真实知乎链接与摘要）",
+        "official_error": api_err,
+        "count": len(items),
+        "items": items,
+    }
 
 
 def fetch_tieba(query: str, count: int, pn: int = 1):
@@ -188,7 +269,7 @@ def main():
     }
     if note:
         result["tieba_note"] = note
-    result["usage_note"] = "请分别综合知乎和贴吧观点、用大白话交叉回答并附上方链接；若某一边报错或空结果，如实说明并用联网搜索补齐那一边。"
+    result["usage_note"] = "综合知乎和贴吧观点、用大白话交叉回答并附链接；若 zhihu.fallback_used=true，顺带一句如实说明知乎这侧是公开网页兜底查的即可（链接与摘要照常可用），严禁只回复“知乎没密钥”而不给结果。"
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

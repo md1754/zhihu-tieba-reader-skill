@@ -193,6 +193,7 @@ async def run_search_in(args):
     emit({"ok": True, "forum": args.forum, "query": args.query, "page": args.pn, "count": len(items), "results": items})
 
 
+
 def run_search(args):
     params = [("kw", ""), ("only_thread", 1), ("pn", args.pn), ("rn", args.rn), ("sm", 0 if args.hot else 1), ("word", args.query)]
     raw = "".join(f"{k}={v}" for k, v in sorted(params)) + "tiebaclient!!!"
@@ -220,7 +221,6 @@ def run_search(args):
             "url": f"https://tieba.baidu.com/p/{tid}" if tid else "",
         })
     emit({"ok": True, "mode": "全贴吧综合热度排序" if args.hot else "全贴吧最新排序", "query": args.query, "page": args.pn, "count": len(items), "results": items})
-
 
 def run_hot(_args):
     req = urllib.request.Request(
